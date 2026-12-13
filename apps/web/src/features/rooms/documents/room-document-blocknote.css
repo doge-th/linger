@@ -972,6 +972,14 @@
   --bn-shadow-light: var(--town-shadow-sm);
 }
 
+/* Tooltips read as the same white popover pill as the rest of Web. Override
+   the tooltip itself rather than the --bn-colors-tooltip-* tokens: those also
+   color Mantine badges and slash-menu icon tiles on the white menu surface. */
+.bn-root.room-document-blocknote__view .bn-tooltip {
+  background-color: hsl(var(--town-popover));
+  color: hsl(var(--town-foreground));
+}
+
 .room-document-blocknote .bn-editor [data-content-type="table"] :is(th, td) {
   border-color: hsl(var(--town-border));
 }

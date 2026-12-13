@@ -124,6 +124,13 @@
   --bn-shadow-light: var(--town-shadow-sm);
 }
 
+/* Same white popover pill as the editable view; the tokens stay untouched so
+   badges and slash-menu icon tiles keep their accent styling. */
+.bn-root.read-only-blocknote-document__view .bn-tooltip {
+  background-color: hsl(var(--town-popover));
+  color: hsl(var(--town-foreground));
+}
+
 .read-only-blocknote-document
   .bn-editor
   [data-content-type="table"]
