@@ -1703,12 +1703,15 @@ describe("MessageComposer", () => {
     const onSend = vi.fn();
     const resolvers = new Map<
       string,
-      (value: {
-        documentId: string;
-        name: string;
-        tenantId: string;
-        updatedAt: string;
-      }) => void
+      {
+        resolve: (value: {
+          documentId: string;
+          name: string;
+          tenantId: string;
+          updatedAt: string;
+        }) => void;
+        reject: (error: Error) => void;
+      }
     >();
     const resolveDocumentLink = vi.fn(
       ({ documentId }: { documentId: string }) =>
@@ -1718,10 +1721,7 @@ describe("MessageComposer", () => {
           tenantId: string;
           updatedAt: string;
         }>((resolve, reject) => {
-          resolvers.set(documentId, resolve);
-          if (documentId === "doc-a") {
-            reject(new Error("Document cannot be shared in this Room."));
-          }
+          resolvers.set(documentId, { resolve, reject });
         }),
     );
     render(
@@ -1753,20 +1753,101 @@ describe("MessageComposer", () => {
       tenantId: "tenant-1",
       updatedAt: "2026-08-08T10:00:00Z",
     };
+    // doc-a resolves first; doc-z is denied afterwards. doc-a must survive
+    // the denial of doc-z with its reference intact.
     act(() => {
-      resolvers.get("doc-z")!({ documentId: "doc-z", ...shared });
-      resolvers.get("doc-a")!({ documentId: "doc-a", ...shared });
+      resolvers.get("doc-a")!.resolve({ documentId: "doc-a", ...shared });
+    });
+    await waitFor(() => expect(editor).toHaveValue("@Document @Shared "));
+    act(() => {
+      resolvers
+        .get("doc-z")!
+        .reject(new Error("Document cannot be shared in this Room."));
     });
     await waitFor(() =>
       expect(editor).toHaveValue(
-        `@Shared ${window.location.origin}/t/tenant-1/documents/doc-a `,
+        `${window.location.origin}/t/tenant-1/documents/doc-z @Shared `,
       ),
     );
 
     fireEvent.keyDown(editor, { key: "Enter" });
     expect(onSend).toHaveBeenCalledWith(
       expect.objectContaining({
-        documentReferences: [{ documentId: "doc-z", token: "@Shared" }],
+        documentReferences: [{ documentId: "doc-a", token: "@Shared" }],
+      }),
+    );
+  });
+
+  it("replaces pending tokens at their shifted positions when editing before @Document", async () => {
+    const onSend = vi.fn();
+    const resolvers = new Map<
+      string,
+      (value: {
+        documentId: string;
+        name: string;
+        tenantId: string;
+        updatedAt: string;
+      }) => void
+    >();
+    const resolveDocumentLink = vi.fn(
+      ({ documentId }: { documentId: string }) =>
+        new Promise<{
+          documentId: string;
+          name: string;
+          tenantId: string;
+          updatedAt: string;
+        }>((resolve) => {
+          resolvers.set(documentId, resolve);
+        }),
+    );
+    render(
+      <MessageComposer
+        documentOptions={[]}
+        documentOptionsReady
+        onSend={onSend}
+        resolveDocumentLink={resolveDocumentLink}
+      />,
+    );
+    const editor = screen.getByLabelText<HTMLTextAreaElement>("Message Room");
+    const pasteLink = (documentId: string) => {
+      const value = `${window.location.origin}/t/tenant-1/documents/${documentId}`;
+      const paste = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(paste, "clipboardData", {
+        value: {
+          getData: (type: string) => (type === "text/plain" ? value : ""),
+        },
+      });
+      act(() => {
+        editor.dispatchEvent(paste);
+      });
+    };
+    pasteLink("doc-a");
+    pasteLink("doc-z");
+
+    // Editing before @Document while both links are resolving shifts the
+    // pending tokens; each must be replaced at its new position, not at the
+    // prefix of the other pending token.
+    fireEvent.change(editor, {
+      target: { value: "See @Document @Document_2 " },
+    });
+    const shared = {
+      name: "Shared",
+      tenantId: "tenant-1",
+      updatedAt: "2026-08-08T10:00:00Z",
+    };
+    act(() => {
+      resolvers.get("doc-a")!({ documentId: "doc-a", ...shared });
+      resolvers.get("doc-z")!({ documentId: "doc-z", ...shared });
+    });
+    await waitFor(() => expect(editor).toHaveValue("See @Shared @Shared_2 "));
+
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(onSend).toHaveBeenCalledWith(
+      expect.objectContaining({
+        documentReferences: [
+          { documentId: "doc-a", token: "@Shared" },
+          { documentId: "doc-z", token: "@Shared_2" },
+        ],
       }),
     );
   });
