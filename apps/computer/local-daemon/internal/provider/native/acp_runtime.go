@@ -309,7 +309,7 @@ func (r *acpRuntime) prestart(ctx context.Context, spec RunSpec, program, key st
 	}
 	if !caps.supportsResidency() {
 		residents.retire(proc)
-		return nil, fmt.Errorf("%w: %s ACP server lacks session list or resume support", ErrProviderPrepareNotEligible, name)
+		return nil, fmt.Errorf("%w: %s ACP server lacks session load or list/resume support", ErrProviderPrepareNotEligible, name)
 	}
 	if r.dialect.WarmPrestart != nil {
 		if err := r.dialect.WarmPrestart(ctx, proc, r.profile.Env, spec.Dir); err != nil {
