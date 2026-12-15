@@ -366,6 +366,8 @@ func BuiltinSpecs() []Spec {
 			},
 			HasLocalCredential: dshHasLocalCredential,
 		},
+		kimiCodeBuiltinSpec(),
+		miniMaxCodeBuiltinSpec(),
 	}
 }
 
@@ -585,6 +587,9 @@ func normalizeLocalSpec(spec Spec, builtins map[string]Spec, seen map[string]boo
 			return Spec{}, false
 		}
 		if spec.Command != builtin.Command || !slices.Equal(spec.Args, builtin.Args) {
+			return Spec{}, false
+		}
+		if spec.NPMPackage != "" && builtin.NPMPackage == "" {
 			return Spec{}, false
 		}
 		if spec.NPMPackage != "" &&
@@ -880,11 +885,14 @@ func (m *Manager) ResolveModelExecution(model string, baseEnv map[string]string)
 		rawModel = parsedModel
 	}
 
-	env := augmentHarnessRuntimeEnv(baseEnv)
+	env := curatedHarnessRuntimeEnv(chosen.spec, augmentHarnessRuntimeEnv(baseEnv))
 	for k, v := range chosen.env {
 		if !IsForbiddenEnvKey(k) && v != "" {
 			env[k] = v
 		}
+	}
+	if err := prepareCuratedHarnessRuntime(chosen.spec, env); err != nil {
+		return Execution{}, false
 	}
 	return Execution{
 		HarnessID:      chosen.spec.ID,
@@ -1360,7 +1368,7 @@ func (m *Manager) evaluateHarness(
 	}
 	sort.Strings(configuredKeys)
 
-	mergedEnv := augmentHarnessRuntimeEnv(baseEnv)
+	mergedEnv := curatedHarnessRuntimeEnv(spec, augmentHarnessRuntimeEnv(baseEnv))
 	for k, v := range filteredEnv {
 		mergedEnv[k] = v
 	}
@@ -1533,6 +1541,15 @@ func (m *Manager) evaluateHarness(
 		out.diagnostic.Error = &wire.AcpHarnessDiagnosticError{
 			Code:    "RUNTIME_NOT_INSTALLED",
 			Message: fmt.Sprintf("%s is disabled on this Computer", spec.Name),
+		}
+		return out
+	}
+
+	if err := prepareCuratedHarnessRuntime(spec, mergedEnv); err != nil {
+		out.diagnostic.Status = "error"
+		out.diagnostic.Error = &wire.AcpHarnessDiagnosticError{
+			Code:    "RUNTIME_DIAGNOSTIC_FAILED",
+			Message: clipString(err.Error(), 240),
 		}
 		return out
 	}
@@ -1738,6 +1755,9 @@ func sortedActiveSlice(active map[string]resolvedHarness) []resolvedHarness {
 }
 
 func findHarnessExecutable(spec Spec, harnessesDir string, env map[string]string) (entryPath, resolvedPath string, modUnixNs int64) {
+	if entry, resolved, mod, handled := findCuratedHarnessExecutable(spec, env); handled {
+		return entry, resolved, mod
+	}
 	return findCommandExecutable(spec.Command, spec.ID, harnessesDir, env, spec.Source != "builtin")
 }
 
