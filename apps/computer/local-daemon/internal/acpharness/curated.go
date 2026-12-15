@@ -120,26 +120,33 @@ func prepareCuratedHarnessRuntime(spec Spec, env map[string]string) error {
 	return privatefs.EnsureDir(home)
 }
 
-func curatedHarnessHasLocalCredential(harnessID string, env map[string]string) bool {
-	home := curatedHarnessHome(Spec{ID: harnessID, Source: "builtin"}, env)
+func curatedHarnessCredentialPath(spec Spec, env map[string]string) string {
+	home := curatedHarnessHome(spec, env)
 	if home == "" {
-		return false
+		return ""
 	}
-	credentialPath := filepath.Join(home, "config.yaml")
-	if harnessID == kimiHarnessID {
-		credentialPath = filepath.Join(home, "credentials", "kimi-code.json")
+	if spec.ID == kimiHarnessID {
+		return filepath.Join(home, "credentials", "kimi-code.json")
+	}
+	return filepath.Join(home, "config.yaml")
+}
+
+func curatedHarnessHasLocalCredential(harnessID string, env map[string]string) bool {
+	credentialPath := curatedHarnessCredentialPath(Spec{ID: harnessID, Source: "builtin"}, env)
+	if credentialPath == "" {
+		return false
 	}
 	info, err := os.Stat(credentialPath)
 	return err == nil && info.Mode().IsRegular() && info.Size() > 0
 }
 
-func findCuratedHarnessExecutable(spec Spec, env map[string]string) (entryPath, resolvedPath string, modUnixNs int64, handled bool) {
+func findCuratedHarnessExecutable(spec Spec, env, overrides map[string]string) (entryPath, resolvedPath string, modUnixNs int64, handled bool) {
 	if spec.Source != "builtin" || (spec.ID != kimiHarnessID && spec.ID != mcodeHarnessID) {
 		return "", "", 0, false
 	}
-	override := strings.TrimSpace(env["LINGER_KIMI_PATH"])
+	override := strings.TrimSpace(overrides["LINGER_KIMI_PATH"])
 	if spec.ID == mcodeHarnessID {
-		override = strings.TrimSpace(env["LINGER_MCODE_PATH"])
+		override = strings.TrimSpace(overrides["LINGER_MCODE_PATH"])
 	}
 	if override != "" {
 		if !filepath.IsAbs(override) {
@@ -152,14 +159,14 @@ func findCuratedHarnessExecutable(spec Spec, env map[string]string) (entryPath, 
 		return entry, resolved, mod, true
 	}
 	if runtime.GOOS == "windows" {
-		return "", "", 0, true
+		return "", "", 0, spec.ID == mcodeHarnessID
 	}
 	home := strings.TrimSpace(env["HOME"])
 	if home == "" {
 		home = strings.TrimSpace(env["USERPROFILE"])
 	}
 	if !filepath.IsAbs(home) {
-		return "", "", 0, true
+		return "", "", 0, spec.ID == mcodeHarnessID
 	}
 	var candidates []string
 	if spec.ID == kimiHarnessID {
@@ -175,5 +182,5 @@ func findCuratedHarnessExecutable(spec Spec, env map[string]string) (entryPath, 
 			return entry, resolved, mod, true
 		}
 	}
-	return "", "", 0, true
+	return "", "", 0, spec.ID == mcodeHarnessID
 }

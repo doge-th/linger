@@ -250,17 +250,22 @@ type Options struct {
 	Environment        func() map[string]string
 	ProbeTimeout       time.Duration
 	OnChanged          func(context.Context)
+	// ExecutableOverrides contains trusted absolute paths captured from the
+	// daemon's raw process environment before RuntimeEnvironment scrubbing.
+	// They are used only for discovery and are never forwarded to child processes.
+	ExecutableOverrides map[string]string
 }
 
 // Manager discovers locally trusted ACP 1.0 harnesses, persists owner-supplied
 // business keys via `privatefs`, and resolves per-model execution profiles.
 type Manager struct {
-	stateDir     string
-	harnessesDir string
-	tempBase     string
-	baseEnvFn    func() map[string]string
-	probeTimeout time.Duration
-	onChanged    func(context.Context)
+	stateDir            string
+	harnessesDir        string
+	tempBase            string
+	baseEnvFn           func() map[string]string
+	executableOverrides map[string]string
+	probeTimeout        time.Duration
+	onChanged           func(context.Context)
 
 	writeMu            sync.Mutex
 	mutationSeq        atomic.Uint64
@@ -301,16 +306,17 @@ func NewManager(opts Options) *Manager {
 		}
 	}
 	return &Manager{
-		stateDir:           strings.TrimSpace(opts.StateDirectory),
-		harnessesDir:       harnessesDir,
-		tempBase:           strings.TrimSpace(opts.TempBase),
-		baseEnvFn:          opts.Environment,
-		probeTimeout:       timeout,
-		onChanged:          opts.OnChanged,
-		activeSkillDigests: map[string]string{},
-		cache:              map[probeCacheKey]cachedProbe{},
-		connectorCache:     map[connectorProbeKey]cachedConnectorProbe{},
-		active:             map[string]resolvedHarness{},
+		stateDir:            strings.TrimSpace(opts.StateDirectory),
+		harnessesDir:        harnessesDir,
+		tempBase:            strings.TrimSpace(opts.TempBase),
+		baseEnvFn:           opts.Environment,
+		executableOverrides: maps.Clone(opts.ExecutableOverrides),
+		probeTimeout:        timeout,
+		onChanged:           opts.OnChanged,
+		activeSkillDigests:  map[string]string{},
+		cache:               map[probeCacheKey]cachedProbe{},
+		connectorCache:      map[connectorProbeKey]cachedConnectorProbe{},
+		active:              map[string]resolvedHarness{},
 	}
 }
 
@@ -1391,7 +1397,7 @@ func (m *Manager) evaluateHarness(
 	var modUnixNs int64
 	installed := true
 	if hasRuntime {
-		entryPath, execPath, modUnixNs = findHarnessExecutable(spec, m.harnessesDir, baseEnv)
+		entryPath, execPath, modUnixNs = findHarnessExecutable(spec, m.harnessesDir, baseEnv, m.executableOverrides)
 		installed = execPath != ""
 	} else if len(spec.Connectors) > 0 {
 		for _, conn := range spec.Connectors {
@@ -1754,8 +1760,8 @@ func sortedActiveSlice(active map[string]resolvedHarness) []resolvedHarness {
 	return out
 }
 
-func findHarnessExecutable(spec Spec, harnessesDir string, env map[string]string) (entryPath, resolvedPath string, modUnixNs int64) {
-	if entry, resolved, mod, handled := findCuratedHarnessExecutable(spec, env); handled {
+func findHarnessExecutable(spec Spec, harnessesDir string, env map[string]string, overrides map[string]string) (entryPath, resolvedPath string, modUnixNs int64) {
+	if entry, resolved, mod, handled := findCuratedHarnessExecutable(spec, env, overrides); handled {
 		return entry, resolved, mod
 	}
 	return findCommandExecutable(spec.Command, spec.ID, harnessesDir, env, spec.Source != "builtin")
@@ -1846,6 +1852,11 @@ func digestEnvForHarness(spec Spec, env map[string]string) string {
 			if info, err := os.Stat(filepath.Join(home, ".dsh", ".credentials.yaml")); err == nil {
 				_, _ = fmt.Fprintf(h, "dsh-cred:%d:%d\x00", info.Size(), info.ModTime().UnixNano())
 			}
+		}
+	}
+	if credentialPath := curatedHarnessCredentialPath(spec, env); credentialPath != "" {
+		if info, err := os.Stat(credentialPath); err == nil {
+			_, _ = fmt.Fprintf(h, "%s-cred:%d:%d\x00", spec.ID, info.Size(), info.ModTime().UnixNano())
 		}
 	}
 	return hex.EncodeToString(h.Sum(nil))

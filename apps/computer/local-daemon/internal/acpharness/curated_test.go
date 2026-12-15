@@ -6,6 +6,9 @@ import (
 	"runtime"
 	"slices"
 	"testing"
+	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computerconfig"
 )
 
 func curatedSpecsForTest(t *testing.T) map[string]Spec {
@@ -185,16 +188,14 @@ func TestCuratedHarnessExecutableOverridesAndStandardPaths(t *testing.T) {
 		override := filepath.Join(t.TempDir(), "bin", tc.command)
 		writeExecutable(override)
 		entry, resolved, mod, handled := findCuratedHarnessExecutable(Spec{ID: tc.id, Source: "builtin", Command: tc.command}, map[string]string{
-			tc.overrideKey: override,
-			"PATH":         filepath.Join(t.TempDir(), "missing"),
-		})
+			"PATH": filepath.Join(t.TempDir(), "missing"),
+		}, map[string]string{tc.overrideKey: override})
 		if !handled || entry != override || resolved == "" || mod == 0 {
 			t.Fatalf("%s override did not resolve: entry=%q resolved=%q handled=%v", tc.id, entry, resolved, handled)
 		}
 		entry, resolved, _, handled = findCuratedHarnessExecutable(Spec{ID: tc.id, Source: "builtin", Command: tc.command}, map[string]string{
-			tc.overrideKey: tc.command,
-			"PATH":         filepath.Dir(override),
-		})
+			"PATH": filepath.Dir(override),
+		}, map[string]string{tc.overrideKey: tc.command})
 		if !handled || entry != "" || resolved != "" {
 			t.Fatalf("%s relative override did not fail closed", tc.id)
 		}
@@ -205,13 +206,13 @@ func TestCuratedHarnessExecutableOverridesAndStandardPaths(t *testing.T) {
 	home := t.TempDir()
 	kimiPath := filepath.Join(home, ".local", "bin", "kimi")
 	writeExecutable(kimiPath)
-	entry, resolved, _, _ := findCuratedHarnessExecutable(kimiCodeBuiltinSpec(), map[string]string{"HOME": home, "PATH": filepath.Join(home, "missing")})
+	entry, resolved, _, _ := findCuratedHarnessExecutable(kimiCodeBuiltinSpec(), map[string]string{"HOME": home, "PATH": filepath.Join(home, "missing")}, nil)
 	if entry != kimiPath || resolved == "" {
 		t.Fatalf("standard Kimi install was not discovered: %q %q", entry, resolved)
 	}
 	mcodePath := filepath.Join(home, ".minimax-code", "current", "bin", "mcode")
 	writeExecutable(mcodePath)
-	entry, resolved, _, _ = findCuratedHarnessExecutable(miniMaxCodeBuiltinSpec(), map[string]string{"HOME": home, "PATH": filepath.Join(home, "missing")})
+	entry, resolved, _, _ = findCuratedHarnessExecutable(miniMaxCodeBuiltinSpec(), map[string]string{"HOME": home, "PATH": filepath.Join(home, "missing")}, nil)
 	if entry != mcodePath || resolved == "" {
 		t.Fatalf("standard MiniMax install was not discovered: %q %q", entry, resolved)
 	}
@@ -247,5 +248,163 @@ func TestCuratedHarnessManifestValidation(t *testing.T) {
 	}
 	if _, ok := normalizeLocalSpec(Spec{ID: "custom", Name: "Custom", Command: "custom-acp", NPMPackage: "@acme/custom@1.0.0"}, builtins, map[string]bool{}); !ok {
 		t.Fatal("ordinary local scoped package regressed")
+	}
+}
+
+func writeCuratedACPTestExecutable(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf 'kimi 2.10.1\n'
+  exit 0
+fi
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"close":{}}},"authMethods":[]}}'
+      ;;
+    *'"method":"session/new"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-kimi","configOptions":[{"id":"model","category":"model","currentValue":"kimi-k2.5","options":[{"value":"kimi-k2.5","name":"Kimi K2.5"}]}]}}'
+      ;;
+    *'"method":"session/close"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{}}'
+      exit 0
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeCuratedTestCredential(t *testing.T, spec Spec, env map[string]string) string {
+	t.Helper()
+	credentialPath := curatedHarnessCredentialPath(spec, env)
+	if err := os.MkdirAll(filepath.Dir(credentialPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(credentialPath, []byte("test-only-placeholder"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return credentialPath
+}
+
+func TestManagerDiscoverUsesRawExecutableOverridesWithoutLeakingThem(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell ACP fixture")
+	}
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	harnessesDir := filepath.Join(root, "harnesses")
+	for _, dir := range []string{stateDir, harnessesDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	override := filepath.Join(root, "override-kimi")
+	writeCuratedACPTestExecutable(t, override)
+	rawEnv := map[string]string{
+		"HOME": root, "PATH": "/usr/bin:/bin", "LINGER_KIMI_PATH": override,
+	}
+	scrubbedEnv := computerconfig.RuntimeEnvironment(rawEnv, "")
+	if scrubbedEnv["LINGER_KIMI_PATH"] != "" {
+		t.Fatal("test fixture did not scrub the raw override")
+	}
+	spec := kimiCodeBuiltinSpec()
+	writeCuratedTestCredential(t, spec, scrubbedEnv)
+	manager := NewManager(Options{
+		StateDirectory: stateDir, HarnessesDirectory: harnessesDir, TempBase: root,
+		Environment:         func() map[string]string { return scrubbedEnv },
+		ExecutableOverrides: map[string]string{"LINGER_KIMI_PATH": override},
+	})
+	enabled := true
+	configured, err := manager.Configure(t.Context(), ConfigureInput{HarnessID: "kimi", Enabled: &enabled})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if configured.Status != "ready" || !configured.Installed || len(configured.Models) != 1 {
+		t.Fatalf("scrubbed override did not produce a ready Kimi configuration: %+v", configured)
+	}
+	execution, ok := manager.ResolveModelExecution("kimi/kimi-k2.5", scrubbedEnv)
+	if !ok || execution.EntryPath != override {
+		t.Fatalf("override execution did not resolve: %+v, ok=%v", execution, ok)
+	}
+	if execution.Environment["LINGER_KIMI_PATH"] != "" {
+		t.Fatal("raw override leaked into the child environment")
+	}
+	if execution.Environment["KIMI_CODE_HOME"] != filepath.Join(root, ".linger", "kimi-code") {
+		t.Fatalf("override execution lost isolated home: %+v", execution.Environment)
+	}
+}
+
+func TestManagerDiscoverFindsDesktopProvisionedKimi(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell ACP fixture")
+	}
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	harnessesDir := filepath.Join(root, "harnesses")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	managed := filepath.Join(harnessesDir, "kimi", "runtime", "node_modules", ".bin", "kimi")
+	writeCuratedACPTestExecutable(t, managed)
+	// A second executable under bin/ must never be selected for a curated runtime.
+	writeCuratedACPTestExecutable(t, filepath.Join(harnessesDir, "kimi", "bin", "kimi"))
+	baseEnv := map[string]string{"HOME": root, "PATH": filepath.Join(root, "missing")}
+	spec := kimiCodeBuiltinSpec()
+	writeCuratedTestCredential(t, spec, baseEnv)
+	manager := NewManager(Options{
+		StateDirectory: stateDir, HarnessesDirectory: harnessesDir, TempBase: root,
+		Environment: func() map[string]string { return baseEnv },
+	})
+	enabled := true
+	configured, err := manager.Configure(t.Context(), ConfigureInput{HarnessID: "kimi", Enabled: &enabled})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if configured.Status != "ready" {
+		t.Fatalf("Desktop-provisioned Kimi was not ready: %+v", configured)
+	}
+	execution, ok := manager.ResolveModelExecution("kimi/kimi-k2.5", baseEnv)
+	if !ok || execution.EntryPath != managed {
+		t.Fatalf("Desktop-provisioned Kimi was not discovered: %+v, ok=%v", execution, ok)
+	}
+}
+
+func TestCuratedCredentialDigestChangesAfterRelogin(t *testing.T) {
+	home := t.TempDir()
+	for _, spec := range []Spec{kimiCodeBuiltinSpec(), miniMaxCodeBuiltinSpec()} {
+		env := map[string]string{"HOME": home}
+		before := digestEnvForHarness(spec, env)
+		credentialPath := writeCuratedTestCredential(t, spec, env)
+		afterLogin := digestEnvForHarness(spec, env)
+		if afterLogin == before {
+			t.Fatalf("%s login did not change the probe digest", spec.ID)
+		}
+		if err := os.WriteFile(credentialPath, []byte("new-login-state-with-a-different-size"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		changed := time.Now().Add(5 * time.Second)
+		if err := os.Chtimes(credentialPath, changed, changed); err != nil {
+			t.Fatal(err)
+		}
+		afterRelogin := digestEnvForHarness(spec, env)
+		if afterRelogin == afterLogin {
+			t.Fatalf("%s re-login did not change the probe digest", spec.ID)
+		}
+		if again := digestEnvForHarness(spec, env); again != afterRelogin {
+			t.Fatalf("%s digest is not deterministic for unchanged credentials", spec.ID)
+		}
+		if err := os.Remove(credentialPath); err != nil {
+			t.Fatal(err)
+		}
+		if afterLogout := digestEnvForHarness(spec, env); afterLogout == afterRelogin {
+			t.Fatalf("%s logout did not invalidate the probe digest", spec.ID)
+		}
 	}
 }
