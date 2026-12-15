@@ -400,8 +400,8 @@ func ProbeACPCatalog(ctx context.Context, inv Invocation, opts ACPProbeOptions) 
 	env := invocationEnvironment(inv)
 	openCall := opts.OpenCall
 	if openCall == nil {
-		if opts.InteractiveWorkBuddyAuth && providerID == workBuddyHarnessID {
-			openCall = workBuddyOpenSession
+		if providerID == workBuddyHarnessID {
+			openCall = workBuddyOpenSession(opts.InteractiveWorkBuddyAuth)
 		} else {
 			openCall = func(_ context.Context, _ *acpConn, _ map[string]string, open func() (json.RawMessage, error)) (json.RawMessage, error) {
 				return open()

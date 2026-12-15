@@ -266,6 +266,7 @@ type Manager struct {
 	probeTimeout time.Duration
 	onChanged    func(context.Context)
 
+	configureMu        sync.Mutex
 	writeMu            sync.Mutex
 	mutationSeq        atomic.Uint64
 	skillsMu           sync.Mutex
@@ -605,6 +606,9 @@ func normalizeLocalSpec(spec Spec, builtins map[string]Spec, seen map[string]boo
 		if spec.Command != builtin.Command || !slices.Equal(spec.Args, builtin.Args) {
 			return Spec{}, false
 		}
+		if spec.NPMPackage != "" && builtin.NPMPackage == "" {
+			return Spec{}, false
+		}
 		if spec.NPMPackage != "" &&
 			spec.NPMPackage != builtin.NPMPackage &&
 			!strings.HasPrefix(spec.NPMPackage, builtin.NPMPackage+"@") {
@@ -920,15 +924,24 @@ func (m *Manager) ResolveModelExecution(model string, baseEnv map[string]string)
 // Computer, probes its live ACP catalog when enabled and installed, and
 // returns its redacted diagnostic view.
 func (m *Manager) Configure(ctx context.Context, input ConfigureInput) (wire.AcpHarnessDiagnostic, error) {
+	m.configureMu.Lock()
+	configureLocked := true
 	m.writeMu.Lock()
-	locked := true
-	unlock := func() {
-		if locked {
-			locked = false
+	writeLocked := true
+	unlockWrite := func() {
+		if writeLocked {
+			writeLocked = false
 			m.writeMu.Unlock()
 		}
 	}
-	defer unlock()
+	finish := func() {
+		unlockWrite()
+		if configureLocked {
+			configureLocked = false
+			m.configureMu.Unlock()
+		}
+	}
+	defer finish()
 
 	harnessID := strings.TrimSpace(input.HarnessID)
 	if !harnessIDPattern.MatchString(harnessID) {
@@ -960,7 +973,7 @@ func (m *Manager) Configure(ctx context.Context, input ConfigureInput) (wire.Acp
 		}
 		allowVal := state.AllowUnverified
 		onChanged := m.onChanged
-		unlock()
+		finish()
 		if onChanged != nil {
 			onChanged(ctx)
 		}
@@ -1005,7 +1018,7 @@ func (m *Manager) Configure(ctx context.Context, input ConfigureInput) (wire.Acp
 		m.syncActiveSkills(remaining, state.AllowUnverified)
 		allowVal := state.AllowUnverified
 		onChanged := m.onChanged
-		unlock()
+		finish()
 		if onChanged != nil {
 			onChanged(ctx)
 		}
@@ -1092,7 +1105,10 @@ func (m *Manager) Configure(ctx context.Context, input ConfigureInput) (wire.Acp
 
 	baseEnv := m.baseEnvironment()
 	m.invalidateCacheForHarness(harnessID)
+	unlockWrite()
 	resolved := m.evaluateHarness(ctx, *target, candidate, state.AllowUnverified, baseEnv, true)
+	m.writeMu.Lock()
+	writeLocked = true
 	if enabled && resolved.installed && submittedCredentials {
 		if resolved.diagnostic.Status == "authentication_required" {
 			return wire.AcpHarnessDiagnostic{}, &HarnessError{
@@ -1123,7 +1139,7 @@ func (m *Manager) Configure(ctx context.Context, input ConfigureInput) (wire.Acp
 	m.syncActiveSkills(activeSlice, state.AllowUnverified)
 
 	onChanged := m.onChanged
-	unlock()
+	finish()
 	if onChanged != nil {
 		onChanged(ctx)
 	}

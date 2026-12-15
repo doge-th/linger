@@ -116,11 +116,13 @@ func runStdACPFake(mode string, _ []string) int {
 				send(map[string]any{"jsonrpc": "2.0", "id": frame.ID, "error": map[string]any{"code": acpAuthRequired, "message": "Authentication required"}})
 				continue
 			}
-			send(map[string]any{
-				"jsonrpc": "2.0",
-				"method":  "_codebuddy.ai/authUrl",
-				"params":  map[string]any{"authUrl": "https://www.workbuddy.cn/login?platform=workbuddy&state=test-state&version=2.176.0", "provider": "external"},
-			})
+			if mode != "workbuddy-silent" {
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "_codebuddy.ai/authUrl",
+					"params":  map[string]any{"authUrl": "https://www.workbuddy.cn/login?platform=workbuddy&state=test-state&version=2.176.0", "provider": "external"},
+				})
+			}
 			authenticated = true
 			send(map[string]any{"jsonrpc": "2.0", "id": frame.ID, "result": map[string]any{}})
 		case "session/new":

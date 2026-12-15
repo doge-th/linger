@@ -243,13 +243,6 @@ type acpCapabilities struct {
 	SessionClose  bool
 }
 
-func (c acpCapabilities) supportsResidency() bool {
-	// ACP's loadSession capability is sufficient to reattach after a cold
-	// start. A warm parked process keeps its current session in memory and does
-	// not need session/list or the non-standard session/resume extension.
-	return c.LoadSession || (c.SessionList && c.SessionResume)
-}
-
 func acpCapabilityPresent(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
 	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte("false"))

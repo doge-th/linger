@@ -43,12 +43,17 @@ setting from existing Computer configuration on first load. Existing
   curated WorkBuddy ID handles `_codebuddy.ai/authUrl`; the URL must be
   HTTPS on `www.workbuddy.cn/login` with one non-empty login `state`, and is
   opened through the owned local browser launcher without logging its query.
-  Generic local ACP manifests cannot invoke this browser flow. Background
-  discovery stays silent and reports `authentication_required`; only an explicit
-  Settings > Plugins > Configure action enables the browser flow and its
-  three-minute login budget (other ACP configuration keeps its 45-second
-  budget). WorkBuddy's advertised `loadSession` enables warm resident reuse and
-  cold `session/load`
+  Generic local ACP manifests cannot invoke this browser flow, and a curated
+  harness without an npm runtime rejects every manifest `npm_package` (Desktop
+  enforces the same rule before provisioning). Background discovery and Room
+  turns authenticate silently and return `authentication_required` if a browser
+  is needed; only an explicit Settings > Plugins > Configure action may open it.
+  Agent Service allows 180 seconds and TeamHub 185 seconds for this interactive
+  flow (other ACP configuration keeps 45/50 seconds). The direct-child browser
+  launcher outlives the authentication context. Configure transactions remain
+  serialized, but the global store lock is released during the live probe so
+  Discover and cache commits continue. WorkBuddy's advertised `loadSession`
+  enables warm resident reuse and cold `session/load`
   recovery; the adapter never calls its unsupported `session/close` method.
 - `internal/workspace`: local workspace and Runtime-home preparation.
 - `internal/protocol`: the Daemon's routed command/event model. The wire shapes

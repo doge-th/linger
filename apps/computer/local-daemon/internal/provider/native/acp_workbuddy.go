@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -18,37 +20,53 @@ const workBuddyHarnessID = "workbuddy"
 var workBuddyBrowserOpen = openWorkBuddyLoginPage
 
 // workBuddyOpenSession authenticates each new WorkBuddy ACP process before
-// opening its session. Account credentials do not remove this process-level
-// authentication requirement, including for discovery and cold session recovery.
-func workBuddyOpenSession(ctx context.Context, conn *acpConn, _ map[string]string, open func() (json.RawMessage, error)) (json.RawMessage, error) {
-	authCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	browserErr := make(chan error, 1)
-	var openOnce sync.Once
-	_, err := conn.callObserved(authCtx, "authenticate", map[string]any{"methodId": "external"}, func(frame acpFrame) {
-		target, ok := workBuddyLoginURL(frame)
-		if !ok {
-			return
+// opening its session. Only an explicit Configure may open the official login
+// page; discovery and Room turns fail cleanly when browser authentication is needed.
+func workBuddyOpenSession(allowBrowser bool) func(context.Context, *acpConn, map[string]string, func() (json.RawMessage, error)) (json.RawMessage, error) {
+	return func(ctx context.Context, conn *acpConn, _ map[string]string, open func() (json.RawMessage, error)) (json.RawMessage, error) {
+		authCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		authFlowErr := make(chan error, 1)
+		failAuth := func(err error) {
+			select {
+			case authFlowErr <- err:
+			default:
+			}
+			cancel()
 		}
-		openOnce.Do(func() {
-			openBrowser := workBuddyBrowserOpen
-			go func() {
-				if openErr := openBrowser(authCtx, target); openErr != nil {
-					browserErr <- openErr
-					cancel()
-				}
-			}()
+		var openOnce sync.Once
+		_, err := conn.callObserved(authCtx, "authenticate", map[string]any{"methodId": "external"}, func(frame acpFrame) {
+			if frame.Method != "_codebuddy.ai/authUrl" {
+				return
+			}
+			if !allowBrowser {
+				failAuth(&acpError{Code: acpAuthRequired, Message: "WorkBuddy sign-in is required"})
+				return
+			}
+			target, ok := workBuddyLoginURL(frame)
+			if !ok {
+				failAuth(errors.New("WorkBuddy returned an invalid sign-in URL"))
+				return
+			}
+			openOnce.Do(func() {
+				openBrowser := workBuddyBrowserOpen
+				go func() {
+					if openErr := openBrowser(authCtx, target); openErr != nil {
+						failAuth(fmt.Errorf("WorkBuddy could not open its official sign-in page: %w", openErr))
+					}
+				}()
+			})
 		})
-	})
-	if err != nil {
 		select {
-		case openErr := <-browserErr:
-			return nil, fmt.Errorf("WorkBuddy could not open its official sign-in page: %w", openErr)
+		case flowErr := <-authFlowErr:
+			return nil, flowErr
 		default:
 		}
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
+		return open()
 	}
-	return open()
 }
 
 // workBuddyLoginURL accepts only the official WorkBuddy browser-login
@@ -80,20 +98,18 @@ func workBuddyLoginURL(frame acpFrame) (string, bool) {
 }
 
 func openWorkBuddyLoginPage(ctx context.Context, target string) error {
-	program := ""
-	var args []string
-	switch runtime.GOOS {
-	case "darwin":
-		program, args = "/usr/bin/open", []string{target}
-	case "linux":
-		program, args = "xdg-open", []string{target}
-	case "windows":
-		program, args = "rundll32.exe", []string{"url.dll,FileProtocolHandler", target}
-	default:
-		return errors.New("automatic WorkBuddy sign-in is unsupported on this platform")
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	cmd := ownedCommand(ctx, NewInvocation(program, nil), args...)
-	if err := process.Start(cmd); err != nil {
+	inv, args, err := workBuddyBrowserInvocation(runtime.GOOS, os.Getenv("SYSTEMROOT"), target)
+	if err != nil {
+		return err
+	}
+	// The browser must outlive both the launcher and the authentication context.
+	// StartDirectChild permits that breakaway on Windows without changing Unix
+	// process-group ownership for other provider children.
+	cmd := ownedCommand(context.Background(), inv, args...)
+	if err := process.StartDirectChild(cmd); err != nil {
 		return err
 	}
 	go func() {
@@ -101,4 +117,21 @@ func openWorkBuddyLoginPage(ctx context.Context, target string) error {
 		process.Release(cmd)
 	}()
 	return nil
+}
+
+func workBuddyBrowserInvocation(goos, systemRoot, target string) (Invocation, []string, error) {
+	switch goos {
+	case "darwin":
+		return NewInvocation("/usr/bin/open", nil), []string{target}, nil
+	case "linux":
+		return NewInvocation("xdg-open", nil), []string{target}, nil
+	case "windows":
+		if systemRoot == "" {
+			systemRoot = `C:\Windows`
+		}
+		program := filepath.Join(systemRoot, "System32", "rundll32.exe")
+		return NewInvocation(program, nil), []string{"url.dll,FileProtocolHandler", target}, nil
+	default:
+		return Invocation{}, nil, errors.New("automatic WorkBuddy sign-in is unsupported on this platform")
+	}
 }

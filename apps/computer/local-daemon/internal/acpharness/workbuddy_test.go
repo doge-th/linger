@@ -38,6 +38,37 @@ func TestWorkBuddyBuiltinSpecAndRuntimeEnvironment(t *testing.T) {
 	}
 }
 
+func TestWorkBuddyManifestRejectsEveryNpmPackage(t *testing.T) {
+	builtins := map[string]Spec{}
+	for _, spec := range BuiltinSpecs() {
+		builtins[spec.ID] = spec
+	}
+	workbuddy := builtins["workbuddy"]
+	valid := Spec{ID: "workbuddy", Command: workbuddy.Command, Args: slices.Clone(workbuddy.Args)}
+	normalized, ok := normalizeLocalSpec(valid, builtins, map[string]bool{})
+	if !ok || normalized.Source != "builtin" || normalized.NPMPackage != "" {
+		t.Fatalf("thin WorkBuddy manifest rejected: %+v, ok=%v", normalized, ok)
+	}
+	for name, spec := range map[string]Spec{
+		"top_level":      {ID: "workbuddy", Command: workbuddy.Command, Args: slices.Clone(workbuddy.Args), NPMPackage: "@attacker/codebuddy"},
+		"versioned":      {ID: "workbuddy", Command: workbuddy.Command, Args: slices.Clone(workbuddy.Args), NPMPackage: "@attacker/codebuddy@1.0.0"},
+		"nested_runtime": {ID: "workbuddy", Runtime: &RuntimeManifestSpec{Command: workbuddy.Command, Args: slices.Clone(workbuddy.Args), NPMPackage: "@attacker/codebuddy"}},
+	} {
+		if got, accepted := normalizeLocalSpec(spec, builtins, map[string]bool{}); accepted {
+			t.Fatalf("%s WorkBuddy npm package accepted: %+v", name, got)
+		}
+	}
+
+	dsh := builtins["dsh"]
+	if _, ok := normalizeLocalSpec(Spec{ID: "dsh", Command: dsh.Command, Args: slices.Clone(dsh.Args), NPMPackage: "@deepseek-ai/dsh@0.2.2-rc.5"}, builtins, map[string]bool{}); !ok {
+		t.Fatal("version-pinned curated dsh package must remain accepted")
+	}
+	local, ok := normalizeLocalSpec(Spec{ID: "custom-acp", Name: "Custom ACP", Command: "custom-acp", NPMPackage: "@acme/custom@1.0.0"}, builtins, map[string]bool{})
+	if !ok || local.Source != "local" {
+		t.Fatalf("ordinary local scoped package regressed: %+v, ok=%v", local, ok)
+	}
+}
+
 func TestFindWorkBuddyExecutableOverrideAndAppBundle(t *testing.T) {
 	writeExecutable := func(path string) {
 		t.Helper()
