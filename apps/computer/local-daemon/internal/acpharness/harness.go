@@ -231,6 +231,12 @@ type storedHarnessEntry struct {
 	Env     map[string]string `json:"env,omitempty"`
 }
 
+func sameStoredHarnessEntry(a, b storedHarnessEntry) bool {
+	enabledEqual := a.Enabled == nil && b.Enabled == nil ||
+		(a.Enabled != nil && b.Enabled != nil && *a.Enabled == *b.Enabled)
+	return enabledEqual && maps.Equal(a.Env, b.Env)
+}
+
 type probeCacheKey struct {
 	harnessID  string
 	executable string
@@ -266,12 +272,12 @@ type Manager struct {
 	probeTimeout time.Duration
 	onChanged    func(context.Context)
 
-	configureMu        sync.Mutex
 	writeMu            sync.Mutex
 	mutationSeq        atomic.Uint64
 	skillsMu           sync.Mutex
 	activeSkillDigests map[string]string
 	cacheMu            sync.Mutex
+	cacheGeneration    uint64
 	cache              map[probeCacheKey]cachedProbe
 	connectorCache     map[connectorProbeKey]cachedConnectorProbe
 	active             map[string]resolvedHarness
@@ -924,24 +930,18 @@ func (m *Manager) ResolveModelExecution(model string, baseEnv map[string]string)
 // Computer, probes its live ACP catalog when enabled and installed, and
 // returns its redacted diagnostic view.
 func (m *Manager) Configure(ctx context.Context, input ConfigureInput) (wire.AcpHarnessDiagnostic, error) {
-	m.configureMu.Lock()
-	configureLocked := true
+	if err := ctx.Err(); err != nil {
+		return wire.AcpHarnessDiagnostic{}, &HarnessError{Code: CodeProbeFailed, Message: "ACP harness configuration was canceled or expired before it started.", Retryable: true}
+	}
 	m.writeMu.Lock()
-	writeLocked := true
-	unlockWrite := func() {
-		if writeLocked {
-			writeLocked = false
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
 			m.writeMu.Unlock()
 		}
 	}
-	finish := func() {
-		unlockWrite()
-		if configureLocked {
-			configureLocked = false
-			m.configureMu.Unlock()
-		}
-	}
-	defer finish()
+	defer unlock()
 
 	harnessID := strings.TrimSpace(input.HarnessID)
 	if !harnessIDPattern.MatchString(harnessID) {
@@ -956,6 +956,9 @@ func (m *Manager) Configure(ctx context.Context, input ConfigureInput) (wire.Acp
 		}
 		wasAllowed := state.AllowUnverified
 		state.AllowUnverified = *input.AllowUnverified
+		if err := ctx.Err(); err != nil {
+			return wire.AcpHarnessDiagnostic{}, &HarnessError{Code: CodeProbeFailed, Message: "Local plugin policy update was canceled or expired before it could be saved.", Retryable: true}
+		}
 		if err := m.writeStore(state); err != nil {
 			return wire.AcpHarnessDiagnostic{}, &HarnessError{Code: CodeProbeFailed, Message: "Could not save local plugin policy on this Computer."}
 		}
@@ -973,7 +976,7 @@ func (m *Manager) Configure(ctx context.Context, input ConfigureInput) (wire.Acp
 		}
 		allowVal := state.AllowUnverified
 		onChanged := m.onChanged
-		finish()
+		unlock()
 		if onChanged != nil {
 			onChanged(ctx)
 		}
@@ -1004,10 +1007,16 @@ func (m *Manager) Configure(ctx context.Context, input ConfigureInput) (wire.Acp
 			state.AllowUnverified = *input.AllowUnverified
 		}
 		delete(state.Harnesses, harnessID)
+		if err := ctx.Err(); err != nil {
+			return wire.AcpHarnessDiagnostic{}, &HarnessError{Code: CodeProbeFailed, Message: "ACP harness uninstall was canceled or expired before it could be saved.", Retryable: true}
+		}
 		if err := m.writeStore(state); err != nil {
 			return wire.AcpHarnessDiagnostic{}, &HarnessError{Code: CodeProbeFailed, Message: "Could not update ACP harness store on this Computer."}
 		}
 		m.mutationSeq.Add(1)
+		if err := ctx.Err(); err != nil {
+			return wire.AcpHarnessDiagnostic{}, &HarnessError{Code: CodeProbeFailed, Message: "ACP harness uninstall was canceled or expired before local files could be removed.", Retryable: true}
+		}
 		m.removeLocalManifestFiles(harnessID)
 		m.invalidateCacheForHarness(harnessID)
 		_ = native.StopParkedExternalACPResidents(harnessID, "uninstalled")
@@ -1018,7 +1027,7 @@ func (m *Manager) Configure(ctx context.Context, input ConfigureInput) (wire.Acp
 		m.syncActiveSkills(remaining, state.AllowUnverified)
 		allowVal := state.AllowUnverified
 		onChanged := m.onChanged
-		finish()
+		unlock()
 		if onChanged != nil {
 			onChanged(ctx)
 		}
@@ -1105,10 +1114,25 @@ func (m *Manager) Configure(ctx context.Context, input ConfigureInput) (wire.Acp
 
 	baseEnv := m.baseEnvironment()
 	m.invalidateCacheForHarness(harnessID)
-	unlockWrite()
+	unlock()
 	resolved := m.evaluateHarness(ctx, *target, candidate, state.AllowUnverified, baseEnv, true)
 	m.writeMu.Lock()
-	writeLocked = true
+	locked = true
+	if err := ctx.Err(); err != nil {
+		return wire.AcpHarnessDiagnostic{}, &HarnessError{Code: CodeProbeFailed, Message: "ACP harness configuration was canceled or expired before it could be saved.", Retryable: true}
+	}
+	latest := m.readStore()
+	target = m.lookupSpecForConfigure(harnessID, latest)
+	if target == nil {
+		return wire.AcpHarnessDiagnostic{}, &HarnessError{Code: CodeNotFound, Message: fmt.Sprintf("ACP harness %q was removed before its probe completed.", harnessID)}
+	}
+	if !sameStoredHarnessEntry(existing, latest.Harnesses[harnessID]) {
+		return wire.AcpHarnessDiagnostic{}, &HarnessError{Code: CodeProbeFailed, Message: fmt.Sprintf("%s changed while its probe was running; review and retry the configuration.", target.Name), Retryable: true}
+	}
+	state = latest
+	if input.AllowUnverified != nil {
+		state.AllowUnverified = *input.AllowUnverified
+	}
 	if enabled && resolved.installed && submittedCredentials {
 		if resolved.diagnostic.Status == "authentication_required" {
 			return wire.AcpHarnessDiagnostic{}, &HarnessError{
@@ -1139,7 +1163,7 @@ func (m *Manager) Configure(ctx context.Context, input ConfigureInput) (wire.Acp
 	m.syncActiveSkills(activeSlice, state.AllowUnverified)
 
 	onChanged := m.onChanged
-	finish()
+	unlock()
 	if onChanged != nil {
 		onChanged(ctx)
 	}
@@ -1307,6 +1331,7 @@ func (m *Manager) discoverWithRetry(ctx context.Context, baseEnv map[string]stri
 
 func (m *Manager) invalidateCacheForHarness(harnessID string) {
 	m.cacheMu.Lock()
+	m.cacheGeneration++
 	for k := range m.cache {
 		if k.harnessID == harnessID {
 			delete(m.cache, k)
@@ -1586,20 +1611,28 @@ func (m *Manager) evaluateHarness(
 		modUnixNs:  modUnixNs,
 		envDigest:  envDigest,
 	}
+	m.cacheMu.Lock()
+	generation := m.cacheGeneration
 	if !forceLive {
-		m.cacheMu.Lock()
 		cached, ok := m.cache[key]
 		m.cacheMu.Unlock()
 		if ok {
 			applyProbeToDiagnostic(&out.diagnostic, spec, cached)
 			return out
 		}
+	} else {
+		m.cacheMu.Unlock()
 	}
 
 	probed := m.runProbe(ctx, spec, execPath, mergedEnv, forceLive)
 	if probed.status == "ready" || probed.status == "authentication_required" {
 		m.cacheMu.Lock()
-		m.cache[key] = probed
+		if forceLive || generation == m.cacheGeneration {
+			if forceLive {
+				m.cacheGeneration++
+			}
+			m.cache[key] = probed
+		}
 		m.cacheMu.Unlock()
 	}
 	applyProbeToDiagnostic(&out.diagnostic, spec, probed)

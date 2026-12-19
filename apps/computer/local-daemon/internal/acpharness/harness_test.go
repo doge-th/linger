@@ -992,7 +992,7 @@ func TestConcurrentDiscoverDoesNotRevertConfigureUninstallOrPolicy(t *testing.T)
 	}
 }
 
-func TestConfigureProbeUnlocksDiscoverAndSerializesConfigure(t *testing.T) {
+func TestConfigureProbeUnlocksDiscoverAndConcurrentConfigure(t *testing.T) {
 	root := t.TempDir()
 	stateDir := filepath.Join(root, "state")
 	harnessesDir := filepath.Join(root, ".linger", "harnesses")
@@ -1073,18 +1073,19 @@ func TestConfigureProbeUnlocksDiscoverAndSerializesConfigure(t *testing.T) {
 		secondDone <- err
 	}()
 	<-secondStarted
+	var secondErr error
 	select {
-	case err := <-secondDone:
-		t.Fatalf("second Configure completed while first probe was still blocked: %v", err)
-	case <-time.After(50 * time.Millisecond):
+	case secondErr = <-secondDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("second Configure remained blocked behind the first live probe")
 	}
 
 	release()
 	if err := <-firstDone; err != nil {
 		t.Fatalf("first Configure failed: %v", err)
 	}
-	if err := <-secondDone; err != nil {
-		t.Fatalf("second Configure failed: %v", err)
+	if secondErr != nil {
+		t.Fatalf("second Configure failed: %v", secondErr)
 	}
 	state := mgr.readStore()
 	if !state.AllowUnverified {
@@ -1102,5 +1103,254 @@ func TestConfigureProbeUnlocksDiscoverAndSerializesConfigure(t *testing.T) {
 	mgr.cacheMu.Unlock()
 	if !ok || !active.enabled {
 		t.Fatalf("active cache does not match committed harness state: %+v, ok=%v", active, ok)
+	}
+}
+
+func TestNewerSameHarnessConfigureWinsDuringProbe(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	pluginDir := filepath.Join(root, ".linger", "harnesses", "slow-plugin")
+	for _, dir := range []string{stateDir, pluginDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	probeStarted := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseProbe) }) }
+	t.Cleanup(release)
+	var startedOnce sync.Once
+	slowMCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startedOnce.Do(func() { close(probeStarted) })
+		<-releaseProbe
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"tools":[]}}`)
+	}))
+	defer slowMCP.Close()
+	manifest := `{"id":"slow-plugin","name":"Slow Plugin","default_enabled":false,"connectors":[{"id":"slow-http","name":"Slow HTTP","transport":"http","url":"` + slowMCP.URL + `"}]}`
+	if err := os.WriteFile(filepath.Join(pluginDir, "manifest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hostEnv := map[string]string{"HOME": root, "PATH": "/usr/bin:/bin", "LINGER_WORKBUDDY_PATH": filepath.Join(root, "missing-codebuddy")}
+	mgr := NewManager(Options{StateDirectory: stateDir, HarnessesDirectory: filepath.Dir(pluginDir), TempBase: root, ProbeTimeout: 5 * time.Second, Environment: func() map[string]string { return hostEnv }})
+
+	enabled := true
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := mgr.Configure(t.Context(), ConfigureInput{HarnessID: "slow-plugin", Enabled: &enabled})
+		firstDone <- err
+	}()
+	select {
+	case <-probeStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first Configure did not reach its blocking probe")
+	}
+	disabled := false
+	if _, err := mgr.Configure(t.Context(), ConfigureInput{HarnessID: "slow-plugin", Enabled: &disabled}); err != nil {
+		t.Fatalf("newer disable Configure was blocked by the first probe: %v", err)
+	}
+	release()
+	if err := <-firstDone; err == nil {
+		t.Fatal("stale enable Configure overwrote the newer disable")
+	}
+	entry := mgr.readStore().Harnesses["slow-plugin"]
+	if entry.Enabled == nil || *entry.Enabled {
+		t.Fatalf("newer disable was overwritten by stale enable: %+v", entry)
+	}
+	if got := mgr.mutationSeq.Load(); got != 1 {
+		t.Fatalf("mutationSeq = %d, want only the newer successful commit", got)
+	}
+}
+
+func TestCanceledConfigureDoesNotPersistOrDelete(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	pluginDir := filepath.Join(root, ".linger", "harnesses", "slow-plugin")
+	for _, dir := range []string{stateDir, pluginDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	probeStarted := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseProbe) }) }
+	t.Cleanup(release)
+	var startedOnce sync.Once
+	slowMCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startedOnce.Do(func() { close(probeStarted) })
+		<-releaseProbe
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"tools":[]}}`)
+	}))
+	defer slowMCP.Close()
+	manifestPath := filepath.Join(pluginDir, "manifest.json")
+	manifest := `{"id":"slow-plugin","name":"Slow Plugin","default_enabled":false,"connectors":[{"id":"slow-http","name":"Slow HTTP","transport":"http","url":"` + slowMCP.URL + `"}]}`
+	if err := os.WriteFile(manifestPath, []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hostEnv := map[string]string{"HOME": root, "PATH": "/usr/bin:/bin", "LINGER_WORKBUDDY_PATH": filepath.Join(root, "missing-codebuddy")}
+	mgr := NewManager(Options{StateDirectory: stateDir, HarnessesDirectory: filepath.Dir(pluginDir), TempBase: root, ProbeTimeout: 5 * time.Second, Environment: func() map[string]string { return hostEnv }})
+
+	enabled := true
+	probeCtx, cancelProbe := context.WithCancel(t.Context())
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := mgr.Configure(probeCtx, ConfigureInput{HarnessID: "slow-plugin", Enabled: &enabled})
+		firstDone <- err
+	}()
+	select {
+	case <-probeStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancellable Configure probe did not start")
+	}
+	cancelProbe()
+	release()
+	if err := <-firstDone; err == nil {
+		t.Fatal("canceled Configure unexpectedly succeeded")
+	}
+	state := mgr.readStore()
+	if _, exists := state.Harnesses["slow-plugin"]; exists {
+		t.Fatal("canceled Configure persisted its harness entry")
+	}
+	if got := mgr.mutationSeq.Load(); got != 0 {
+		t.Fatalf("canceled Configure advanced mutationSeq to %d", got)
+	}
+
+	allowUnverified := true
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := mgr.Configure(canceledCtx, ConfigureInput{HarnessID: LocalPolicyHarnessID, AllowUnverified: &allowUnverified}); err == nil {
+		t.Fatal("expired policy update unexpectedly succeeded")
+	}
+	if _, err := mgr.Configure(canceledCtx, ConfigureInput{HarnessID: "slow-plugin", Uninstall: true}); err == nil {
+		t.Fatal("expired uninstall unexpectedly succeeded")
+	}
+	if _, err := os.Stat(manifestPath); err != nil {
+		t.Fatalf("expired uninstall removed the local manifest: %v", err)
+	}
+	if mgr.readStore().AllowUnverified {
+		t.Fatal("expired policy update changed local trust policy")
+	}
+	if got := mgr.mutationSeq.Load(); got != 0 {
+		t.Fatalf("expired operations advanced mutationSeq to %d", got)
+	}
+}
+
+func writeDshCacheRaceFixture(t *testing.T, path, controlDir string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf 'dsh 0.2.2\n'
+  exit 0
+fi
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"close":{}}},"authMethods":[]}}'
+      ;;
+    *'"method":"session/new"'*)
+      if mkdir "$CONTROL_DIR/first-lock" 2>/dev/null; then
+        : > "$CONTROL_DIR/first-started"
+        while [ ! -f "$CONTROL_DIR/release-first" ]; do sleep 0.05; done
+        printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Authentication required"}}'
+      else
+        printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-dsh","configOptions":[{"id":"model","category":"model","currentValue":"deepseek-flash","options":[{"value":"deepseek-flash","name":"DeepSeek Test"}]}]}}'
+      fi
+      ;;
+    *'"method":"session/close"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{}}'
+      exit 0
+      ;;
+  esac
+done
+`
+	script = strings.ReplaceAll(script, "$CONTROL_DIR", controlDir)
+	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func waitForTestFile(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", path)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestStaleDiscoverCannotOverwriteForcedConfigureProbe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell ACP fixture")
+	}
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "state")
+	harnessesDir := filepath.Join(root, ".linger", "harnesses")
+	dshDir := filepath.Join(harnessesDir, "dsh")
+	controlDir := filepath.Join(root, "control")
+	for _, dir := range []string{stateDir, dshDir, controlDir, filepath.Join(root, ".dsh")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifestPath := filepath.Join(dshDir, "manifest.json")
+	manifest := `{"id":"dsh","name":"DeepSeek Harness","command":"dsh","args":["--profile","acp"],"default_enabled":true}`
+	if err := os.WriteFile(manifestPath, []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".dsh", ".credentials.yaml"), []byte("test-only-placeholder"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binDir := filepath.Join(root, "bin")
+	writeDshCacheRaceFixture(t, filepath.Join(binDir, "dsh"), controlDir)
+	hostEnv := map[string]string{
+		"HOME":                  root,
+		"PATH":                  binDir + string(os.PathListSeparator) + "/usr/bin:/bin",
+		"LINGER_WORKBUDDY_PATH": filepath.Join(root, "missing-codebuddy"),
+	}
+	mgr := NewManager(Options{
+		StateDirectory: stateDir, HarnessesDirectory: harnessesDir, TempBase: root,
+		ProbeTimeout: 5 * time.Second,
+		Environment:  func() map[string]string { return hostEnv },
+	})
+
+	discoverDone := make(chan struct{})
+	go func() {
+		_ = mgr.Discover(t.Context(), hostEnv)
+		close(discoverDone)
+	}()
+	waitForTestFile(t, filepath.Join(controlDir, "first-started"))
+
+	enabled := true
+	configured, err := mgr.Configure(t.Context(), ConfigureInput{HarnessID: "dsh", Enabled: &enabled})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if configured.Status != "ready" {
+		t.Fatalf("forced Configure probe was not ready: %+v", configured)
+	}
+	if err := os.WriteFile(filepath.Join(controlDir, "release-first"), []byte("release"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-discoverDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stale Discover did not finish")
+	}
+	mgr.cacheMu.Lock()
+	active := mgr.active["dsh"]
+	mgr.cacheMu.Unlock()
+	if active.diagnostic.Status != "ready" || len(active.diagnostic.Models) != 1 {
+		t.Fatalf("stale Discover overwrote the ready probe: %+v", active.diagnostic)
 	}
 }

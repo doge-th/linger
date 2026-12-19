@@ -114,11 +114,16 @@ func TestWorkBuddyProbeAuthenticationIsSilentUnlessInteractive(t *testing.T) {
 	})
 	originalOpen := workBuddyBrowserOpen
 	browserOpens := 0
+	browserOpened := make(chan struct{}, 1)
 	var browserMu sync.Mutex
 	workBuddyBrowserOpen = func(_ context.Context, _ string) error {
 		browserMu.Lock()
 		browserOpens++
 		browserMu.Unlock()
+		select {
+		case browserOpened <- struct{}{}:
+		default:
+		}
 		return nil
 	}
 	t.Cleanup(func() { workBuddyBrowserOpen = originalOpen })
@@ -154,6 +159,11 @@ func TestWorkBuddyProbeAuthenticationIsSilentUnlessInteractive(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	select {
+	case <-browserOpened:
+	case <-time.After(time.Second):
+		t.Fatal("interactive WorkBuddy browser opener was not called")
 	}
 	browserMu.Lock()
 	opens := browserOpens
